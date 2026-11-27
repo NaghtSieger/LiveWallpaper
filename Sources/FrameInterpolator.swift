@@ -2,6 +2,7 @@ import AVFoundation
 import CoreMedia
 import CoreVideo
 import Foundation
+import ObjectiveC
 import VideoToolbox
 
 enum FrameInterpolationError: LocalizedError {
@@ -44,8 +45,16 @@ struct PlannedFrameOutput: Equatable {
 
 enum FrameInterpolator {
     static var isAvailable: Bool {
-        if #available(macOS 15.4, *) {
-            return VTFrameRateConversionConfiguration.isSupported
+        guard #available(macOS 15.4, *) else { return false }
+        let cls: AnyClass = VTFrameRateConversionConfiguration.self
+        for name in ["isSupported", "processorSupported"] {
+            let sel = NSSelectorFromString(name)
+            if let method = class_getClassMethod(cls, sel) {
+                let imp = method_getImplementation(method)
+                typealias BoolClassGetter = @convention(c) (AnyClass, Selector) -> Bool
+                let getter = unsafeBitCast(imp, to: BoolClassGetter.self)
+                return getter(cls, sel)
+            }
         }
         return false
     }
@@ -106,7 +115,7 @@ enum FrameInterpolator {
         guard #available(macOS 15.4, *) else {
             throw FrameInterpolationError.unsupportedOS
         }
-        guard VTFrameRateConversionConfiguration.isSupported else {
+        guard Self.isAvailable else {
             throw FrameInterpolationError.hardwareUnsupported
         }
 
