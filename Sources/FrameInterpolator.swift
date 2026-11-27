@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreMedia
 import CoreVideo
+import Darwin
 import Foundation
 import ObjectiveC
 import VideoToolbox
@@ -44,8 +45,17 @@ struct PlannedFrameOutput: Equatable {
 }
 
 enum FrameInterpolator {
+    private static var isRunningInVirtualMachine: Bool {
+        var hvPresent: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        guard sysctlbyname("kern.hv_vmm_present", &hvPresent, &size, nil, 0) == 0 else {
+            return false
+        }
+        return hvPresent == 1
+    }
+
     static var isAvailable: Bool {
-        guard #available(macOS 15.4, *) else { return false }
+        guard #available(macOS 15.4, *), !isRunningInVirtualMachine else { return false }
         let cls: AnyClass = VTFrameRateConversionConfiguration.self
         for name in ["isSupported", "processorSupported"] {
             let sel = NSSelectorFromString(name)
