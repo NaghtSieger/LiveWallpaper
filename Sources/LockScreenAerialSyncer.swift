@@ -309,7 +309,7 @@ final class LockScreenAerialSyncer {
         let needsETag = readXattr(named: "LastETag", at: url) == nil
         guard needsSource || needsETag else { return }
 
-        var resolvedETag: String? = nil
+        var resolvedETag: String?
         if needsETag {
             if let src = sourceURL {
                 resolvedETag = fetchETagSync(for: src)
@@ -573,9 +573,8 @@ final class LockScreenAerialSyncer {
         let tmp = aerialCacheDir.appendingPathComponent(".\(item.id)_tmp.mov")
         try? fm.removeItem(at: tmp)
 
-        let ffmpegPath = fm.isExecutableFile(atPath: "/opt/homebrew/bin/ffmpeg")
-            ? "/opt/homebrew/bin/ffmpeg"
-            : "/usr/bin/ffmpeg"
+        let ffmpegPath = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"]
+            .first { fm.isExecutableFile(atPath: $0) } ?? "/usr/bin/ffmpeg"
 
         var args: [String] = ["-y", "-v", "error", "-i", videoURL.path]
         if item.isPortrait {

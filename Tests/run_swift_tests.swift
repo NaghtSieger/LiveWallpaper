@@ -25,18 +25,116 @@ func assertEqual<T: Equatable>(_ a: T, _ b: T, _ msg: String, file: String = #fi
     }
 }
 
-func makeItem(id: String, title: String? = nil, isPortrait: Bool = false) -> WallpaperItem {
+private func resolveFFmpegPath() -> String {
+    let fm = FileManager.default
+    if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
+        for dir in pathEnv.split(separator: ":") {
+            let candidate = "\(dir)/ffmpeg"
+            if fm.isExecutableFile(atPath: candidate) {
+                return candidate
+            }
+        }
+    }
+    for candidate in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"]
+    where fm.isExecutableFile(atPath: candidate) {
+        return candidate
+    }
+    return "ffmpeg"
+}
+
+final class TestFixtures {
+    let rootDir: URL
+    let landscapeURL: URL
+    let portraitURL: URL
+    let sampleMpkgURL: URL
+
+    init() throws {
+        let fm = FileManager.default
+        rootDir = fm.temporaryDirectory.appendingPathComponent("lw_fixtures_\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: rootDir, withIntermediateDirectories: true)
+
+        landscapeURL = rootDir.appendingPathComponent("fixture_landscape.mp4")
+        portraitURL = rootDir.appendingPathComponent("fixture_portrait.mp4")
+        sampleMpkgURL = rootDir.appendingPathComponent("sample.mpkg")
+
+        try Self.generateMP4(dest: landscapeURL, size: "640x360", fps: 30)
+        try Self.generateMP4(dest: portraitURL, size: "360x640", fps: 30)
+        try Self.writeSyntheticMpkg(dest: sampleMpkgURL, videoURL: landscapeURL, title: "CI Synthetic Sample")
+    }
+
+    func cleanup() {
+        try? FileManager.default.removeItem(at: rootDir)
+    }
+
+    private static func generateMP4(dest: URL, size: String, fps: Int) throws {
+        let ffmpeg = Process()
+        ffmpeg.executableURL = URL(fileURLWithPath: resolveFFmpegPath())
+        ffmpeg.arguments = [
+            "-y", "-v", "error",
+            "-f", "lavfi", "-i", "testsrc=size=\(size):rate=\(fps):duration=1.0",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=1.0",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-shortest",
+            dest.path
+        ]
+        ffmpeg.standardOutput = Pipe()
+        ffmpeg.standardError = Pipe()
+        try ffmpeg.run()
+        ffmpeg.waitUntilExit()
+        guard ffmpeg.terminationStatus == 0 else {
+            throw NSError(domain: "TestFixtures", code: Int(ffmpeg.terminationStatus), userInfo: [NSLocalizedDescriptionKey: "Failed generating synthetic MP4 via ffmpeg"])
+        }
+    }
+
+    private static func writeSyntheticMpkg(dest: URL, videoURL: URL, title: String) throws {
+        let projectData = try JSONSerialization.data(withJSONObject: [
+            "title": title,
+            "file": "clip.mp4"
+        ])
+        let videoData = try Data(contentsOf: videoURL)
+        let entries: [(String, Data)] = [
+            ("project.json", projectData),
+            ("clip.mp4", videoData)
+        ]
+
+        func appendUInt32LE(_ val: UInt32, to data: inout Data) {
+            var le = val.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+
+        let magic = Data("PKGM0014".utf8)
+        var header = Data()
+        appendUInt32LE(UInt32(magic.count), to: &header)
+        header.append(magic)
+        appendUInt32LE(UInt32(entries.count), to: &header)
+
+        var blob = Data()
+        for (name, payload) in entries {
+            let nameData = Data(name.utf8)
+            appendUInt32LE(UInt32(nameData.count), to: &header)
+            header.append(nameData)
+            appendUInt32LE(UInt32(blob.count), to: &header)
+            appendUInt32LE(UInt32(payload.count), to: &header)
+            blob.append(payload)
+        }
+        var out = header
+        out.append(blob)
+        try out.write(to: dest)
+    }
+}
+
+func makeItem(id: String, title: String? = nil, filename: String? = nil, isPortrait: Bool = false) -> WallpaperItem {
     WallpaperItem(
         id: id,
-        filename: "\(id).mp4",
+        filename: filename ?? "\(id).mp4",
         title: title ?? id,
-        width: isPortrait ? 1080 : 1920,
-        height: isPortrait ? 1920 : 1080,
-        fps: 60,
-        duration: 10,
+        width: isPortrait ? 360 : 640,
+        height: isPortrait ? 640 : 360,
+        fps: 30,
+        duration: 1.0,
         codec: "h264",
         codecTag: "avc1",
-        hasAudio: false,
+        hasAudio: true,
         isPortrait: isPortrait,
         source: nil
     )
@@ -44,7 +142,7 @@ func makeItem(id: String, title: String? = nil, isPortrait: Bool = false) -> Wal
 
 // MARK: - 1. SettingsStore Tests
 func testSettingsStore() {
-    let suiteName = "com.raphael.livewallpaper.tests.\(UUID().uuidString)"
+    let suiteName = "com.livewallpaper.tests.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suiteName)!
     defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -72,7 +170,7 @@ func testSettingsStore() {
 }
 
 // MARK: - 2. WallpaperSlotView Blur & Z-Order Tests
-func testWallpaperSlotView() {
+func testWallpaperSlotView(fixtures: TestFixtures) {
     let landscape = CGSize(width: 2560, height: 1440)
     let portrait = CGSize(width: 1440, height: 2560)
 
@@ -92,37 +190,36 @@ func testWallpaperSlotView() {
     assertTrue(slot.subviews[1] is NSVisualEffectView, "Blur view is strictly above background view")
     assertTrue(!slot.isBlurBackdropActive, "Blur backdrop hidden when no source configured")
 
-    // Configure with real mp4 source (portrait vs landscape)
-    let lib = WallpaperLibrary()
-    if let portraitItem = lib.items.first(where: { $0.isPortrait }),
-       let landscapeItem = lib.items.first(where: { !$0.isPortrait }) {
-        let pSource = PlaybackSource(item: portraitItem, url: lib.url(for: portraitItem), isMuted: true, volume: 0)
-        assertTrue(!pSource.isVideoOutputEnabled, "PlaybackSource defaults to zero-copy with videoOutput disabled")
+    // Configure with synthetic mp4 fixtures (portrait vs landscape)
+    let portraitItem = makeItem(id: "fx-portrait", filename: fixtures.portraitURL.lastPathComponent, isPortrait: true)
+    let landscapeItem = makeItem(id: "fx-landscape", filename: fixtures.landscapeURL.lastPathComponent, isPortrait: false)
 
-        slot.configure(source: pSource, scaleMode: .smartBlurPortrait, sharpness: 0.0, active: false)
-        assertTrue(slot.isBlurBackdropActive, "Portrait item activates blur backdrop at sharpness=0")
-        assertTrue(!slot.hasMetalViewAllocated, "MetalView is NOT allocated when sharpness=0")
-        assertTrue(!slot.subviews[3].isHidden, "AVPlayerLayer foreground view is visible when sharpness=0")
+    let pSource = PlaybackSource(item: portraitItem, url: fixtures.portraitURL, isMuted: true, volume: 0)
+    assertTrue(!pSource.isVideoOutputEnabled, "PlaybackSource defaults to zero-copy with videoOutput disabled")
 
-        pSource.setVideoOutputEnabled(true)
-        assertTrue(pSource.isVideoOutputEnabled, "PlaybackSource lazily enables videoOutput")
-        slot.updateSharpness(0.35)
+    slot.configure(source: pSource, scaleMode: .smartBlurPortrait, sharpness: 0.0, active: false)
+    assertTrue(slot.isBlurBackdropActive, "Portrait item activates blur backdrop at sharpness=0")
+    assertTrue(!slot.hasMetalViewAllocated, "MetalView is NOT allocated when sharpness=0")
+    assertTrue(!slot.subviews[3].isHidden, "AVPlayerLayer foreground view is visible when sharpness=0")
+
+    pSource.setVideoOutputEnabled(true)
+    assertTrue(pSource.isVideoOutputEnabled, "PlaybackSource lazily enables videoOutput")
+    slot.updateSharpness(0.35)
+    if MetalSharedContext.shared != nil {
         assertTrue(slot.hasMetalViewAllocated, "MetalView is lazily allocated when sharpness > 0")
-        assertTrue(slot.isBlurBackdropActive, "Portrait item keeps blur backdrop when Metal CAS enabled")
-
-        slot.updateSharpness(0.0)
-        pSource.setVideoOutputEnabled(false)
-        assertTrue(!slot.hasMetalViewAllocated, "MetalView is torn down when sharpness returns to 0")
-        assertTrue(!pSource.isVideoOutputEnabled, "PlaybackSource cleanly detaches videoOutput")
-        pSource.stop()
-
-        let lSource = PlaybackSource(item: landscapeItem, url: lib.url(for: landscapeItem), isMuted: true, volume: 0)
-        slot.configure(source: lSource, scaleMode: .smartBlurPortrait)
-        assertTrue(!slot.isBlurBackdropActive, "Landscape item hides blur backdrop on landscape WallpaperSlotView")
-        lSource.stop()
-    } else {
-        assertTrue(false, "Expected portrait and landscape items in live library")
     }
+    assertTrue(slot.isBlurBackdropActive, "Portrait item keeps blur backdrop when Metal CAS enabled")
+
+    slot.updateSharpness(0.0)
+    pSource.setVideoOutputEnabled(false)
+    assertTrue(!slot.hasMetalViewAllocated, "MetalView is torn down when sharpness returns to 0")
+    assertTrue(!pSource.isVideoOutputEnabled, "PlaybackSource cleanly detaches videoOutput")
+    pSource.stop()
+
+    let lSource = PlaybackSource(item: landscapeItem, url: fixtures.landscapeURL, isMuted: true, volume: 0)
+    slot.configure(source: lSource, scaleMode: .smartBlurPortrait)
+    assertTrue(!slot.isBlurBackdropActive, "Landscape item hides blur backdrop on landscape WallpaperSlotView")
+    lSource.stop()
 }
 
 // MARK: - 3. PowerAndActivityMonitor Fullscreen Coordinate & Filtering Tests
@@ -205,7 +302,7 @@ func testRotationLogicAndHistory() {
 }
 
 // MARK: - 5. WallpaperLibrary & Real importFiles Tests
-func testWallpaperLibraryAndImport() throws {
+func testWallpaperLibraryAndImport(fixtures: TestFixtures) throws {
     let fm = FileManager.default
     let tmpDir = fm.temporaryDirectory.appendingPathComponent("lw_swift_lib_test_\(UUID().uuidString)", isDirectory: true)
     try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
@@ -213,19 +310,14 @@ func testWallpaperLibraryAndImport() throws {
 
     // Write manifest with one missing file and one existing file
     let existingURL = tmpDir.appendingPathComponent("existing.mp4")
-    let liveLib = WallpaperLibrary()
-    guard let sample = liveLib.items.first(where: { $0.filename.hasPrefix("08_") }) ?? liveLib.items.first else {
-        assertTrue(false, "Live library must have at least 1 item")
-        return
-    }
-    try fm.copyItem(at: liveLib.url(for: sample), to: existingURL)
+    try fm.copyItem(at: fixtures.landscapeURL, to: existingURL)
 
     let manifestData = """
     {
       "version": 1,
       "items": [
-        {"id":"keep1","filename":"existing.mp4","title":"Existing","width":1920,"height":1080,"fps":30,"duration":5,"codec":"h264","codecTag":"avc1","hasAudio":false,"isPortrait":false,"source":null},
-        {"id":"gone1","filename":"missing.mp4","title":"Missing","width":1920,"height":1080,"fps":30,"duration":5,"codec":"h264","codecTag":"avc1","hasAudio":false,"isPortrait":false,"source":null}
+        {"id":"keep1","filename":"existing.mp4","title":"Existing","width":640,"height":360,"fps":30,"duration":1,"codec":"h264","codecTag":"avc1","hasAudio":true,"isPortrait":false,"source":null},
+        {"id":"gone1","filename":"missing.mp4","title":"Missing","width":640,"height":360,"fps":30,"duration":1,"codec":"h264","codecTag":"avc1","hasAudio":true,"isPortrait":false,"source":null}
       ]
     }
     """.data(using: .utf8)!
@@ -233,47 +325,53 @@ func testWallpaperLibraryAndImport() throws {
 
     // Also drop an unindexed video to verify fallback AVURLAsset probing
     let unindexedURL = tmpDir.appendingPathComponent("unindexed.mp4")
-    try fm.copyItem(at: liveLib.url(for: sample), to: unindexedURL)
+    try fm.copyItem(at: fixtures.landscapeURL, to: unindexedURL)
 
     let testLib = WallpaperLibrary(libraryDir: tmpDir)
     assertEqual(testLib.items.count, 2, "Missing manifest entries pruned and unindexed mp4 discovered")
     assertTrue(testLib.item(withID: "gone1") == nil, "Missing file pruned")
     assertTrue(testLib.item(withID: "keep1") != nil, "Existing manifest item retained")
 
-    // Test real importFiles pipe handling using 8.mpkg into isolated temp library
-    let mpkg8 = URL(fileURLWithPath: "/Users/raphael/Downloads/mpkg文件/8.mpkg")
-    if fm.fileExists(atPath: mpkg8.path) {
-        var finished = false
-        var importedCount = -1
-        var importErr: Error?
-        testLib.importFiles([mpkg8]) { res in
-            switch res {
-            case .success(let c): importedCount = c
-            case .failure(let e): importErr = e
-            }
-            finished = true
+    // Test real importFiles pipe handling using synthetic PKGM0014 mpkg into isolated temp library
+    var finished = false
+    var importedCount = -1
+    var importErr: Error?
+    testLib.importFiles([fixtures.sampleMpkgURL]) { res in
+        switch res {
+        case .success(let c): importedCount = c
+        case .failure(let e): importErr = e
         }
-        let deadline = Date(timeIntervalSinceNow: 20)
-        let loopTimer = Timer.scheduledTimer(withTimeInterval: 0.02, repeats: true) { _ in }
-        defer { loopTimer.invalidate() }
-        while !finished && Date() < deadline {
-            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
-        }
-        assertTrue(finished, "importFiles completed within 20s")
-        assertTrue(importErr == nil, "importFiles succeeded without error: \(importErr?.localizedDescription ?? "none")")
-        assertEqual(importedCount, 1, "importFiles imported 1 mpkg")
-        assertEqual(testLib.items.count, 3, "Library reloaded with imported mpkg")
+        finished = true
     }
+    let deadline = Date(timeIntervalSinceNow: 20)
+    let loopTimer = Timer.scheduledTimer(withTimeInterval: 0.02, repeats: true) { _ in }
+    defer { loopTimer.invalidate() }
+    while !finished && Date() < deadline {
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+    }
+    assertTrue(finished, "importFiles completed within 20s")
+    assertTrue(importErr == nil, "importFiles succeeded without error: \(importErr?.localizedDescription ?? "none")")
+    assertEqual(importedCount, 1, "importFiles imported 1 mpkg")
+    assertEqual(testLib.items.count, 3, "Library reloaded with imported mpkg")
 }
 
-// MARK: - 6. Live 9-Wallpaper AVFoundation Playability & Frame Extraction
-func testLiveWallpapersDecode() {
+// MARK: - 6. Wallpaper AVFoundation Playability & Frame Extraction
+func testLiveWallpapersDecode(fixtures: TestFixtures) {
+    let env = ProcessInfo.processInfo.environment
+    let forceCI = (env["CI"] == "true" || env["LIVEWALLPAPER_CI"] == "1")
     let lib = WallpaperLibrary()
-    assertEqual(lib.items.count, 9, "Live library contains all 9 wallpapers")
+    let targetURLs: [(label: String, url: URL)]
+    if !forceCI && !lib.items.isEmpty {
+        targetURLs = lib.items.map { ($0.filename, lib.url(for: $0)) }
+    } else {
+        targetURLs = [
+            (fixtures.landscapeURL.lastPathComponent, fixtures.landscapeURL),
+            (fixtures.portraitURL.lastPathComponent, fixtures.portraitURL)
+        ]
+    }
 
-    for item in lib.items {
-        let url = lib.url(for: item)
-        let asset = AVURLAsset(url: url)
+    for entry in targetURLs {
+        let asset = AVURLAsset(url: entry.url)
         let sem = DispatchSemaphore(value: 0)
         var ok = false
         var detail = ""
@@ -311,12 +409,12 @@ func testLiveWallpapersDecode() {
             sem.signal()
         }
         _ = sem.wait(timeout: .now() + 10)
-        assertTrue(ok, "AVFoundation playable + frame decode for \(item.filename) (\(detail))")
+        assertTrue(ok, "AVFoundation playable + frame decode for \(entry.label) (\(detail))")
     }
 }
 
 // MARK: - 7. Desktop Window Level, Backdrop Syncer, Trash & Topology Layout Tests
-func testDesktopLevelAndGUIHelpers() throws {
+func testDesktopLevelAndGUIHelpers(fixtures: TestFixtures) throws {
     // 7a. DesktopVideoWindow level matches exact desktopWindow (-2147483623)
     assertEqual(
         DesktopVideoWindow.desktopWindowLevel,
@@ -325,14 +423,14 @@ func testDesktopLevelAndGUIHelpers() throws {
     )
 
     // 7b. Backup original backdrop idempotency & .thumbnails ignore
-    let suiteName = "com.raphael.livewallpaper.backuptest.\(UUID().uuidString)"
+    let suiteName = "com.livewallpaper.tests.backuptest.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suiteName)!
     defer { defaults.removePersistentDomain(forName: suiteName) }
     let s = SettingsStore(defaults: defaults)
 
     StaticBackdropSyncer.backupOriginalBackdropIfNeeded(
         screenKey: "display-1",
-        currentDesktopURL: URL(fileURLWithPath: "/Users/raphael/Movies/LiveWallpapers/.thumbnails/abc_backdrop.jpg"),
+        currentDesktopURL: URL(fileURLWithPath: "/tmp/LiveWallpapers/.thumbnails/abc_backdrop.jpg"),
         settings: s
     )
     assertTrue(s.originalDesktopBackdrops["display-1"] == nil, "Ignores .thumbnails URL during backup")
@@ -351,10 +449,9 @@ func testDesktopLevelAndGUIHelpers() throws {
     )
     assertEqual(s.originalDesktopBackdrops["display-1"], "/System/Library/Desktop Pictures/Sequoia.heic", "Backup is idempotent and does not overwrite")
 
-    // 7c. Portrait backdrop CoreImage blur composition using real #7 portrait video frame
-    let liveLib = WallpaperLibrary()
-    if let portraitItem = liveLib.items.first(where: { $0.isPortrait }) {
-        let asset = AVURLAsset(url: liveLib.url(for: portraitItem))
+    // 7c. Portrait backdrop CoreImage blur composition using synthetic portrait video frame
+    do {
+        let asset = AVURLAsset(url: fixtures.portraitURL)
         let gen = AVAssetImageGenerator(asset: asset)
         gen.appliesPreferredTrackTransform = true
         let sem = DispatchSemaphore(value: 0)
@@ -384,9 +481,9 @@ func testDesktopLevelAndGUIHelpers() throws {
     let tmpDir = fm.temporaryDirectory.appendingPathComponent("lw_trash_test_\(UUID().uuidString)", isDirectory: true)
     try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
     defer { try? fm.removeItem(at: tmpDir) }
-    if let sample = liveLib.items.first(where: { $0.filename.hasPrefix("08_") }) ?? liveLib.items.first {
+    do {
         let copyURL = tmpDir.appendingPathComponent("temp_trash.mp4")
-        try fm.copyItem(at: liveLib.url(for: sample), to: copyURL)
+        try fm.copyItem(at: fixtures.landscapeURL, to: copyURL)
         let lib = WallpaperLibrary(libraryDir: tmpDir)
         assertEqual(lib.items.count, 1, "Temp trash test library starts with 1 item")
         let itemToTrash = lib.items[0]
@@ -400,7 +497,7 @@ func testDesktopLevelAndGUIHelpers() throws {
         assertEqual(reloaded.items.count, 0, "Trashed item removed from manifest.json on disk")
     }
 
-    // 7e. DisplayTopologyLayout normalization for user's 3-display layout
+    // 7e. DisplayTopologyLayout normalization for 3-display layout
     let screens: [(String, CGRect)] = [
         ("main", CGRect(x: 0, y: 0, width: 2560, height: 1440)),
         ("left", CGRect(x: -2560, y: 0, width: 2560, height: 1440)),
@@ -418,9 +515,11 @@ func testDesktopLevelAndGUIHelpers() throws {
         }
     }
     // 7f. Metal CAS shader compilation + SettingsStore sharpness/lockScreen defaults + LockScreenAerialSyncer Index.plist patch
-    assertTrue(MetalVideoView.compileCASShader(), "Metal CAS fragment/vertex shader compiles cleanly on Apple Silicon GPU")
+    if MetalSharedContext.shared != nil {
+        assertTrue(MetalVideoView.compileCASShader(), "Metal CAS fragment/vertex shader compiles cleanly on GPU")
+    }
 
-    let suite2 = "com.raphael.livewallpaper.upgradetest.\(UUID().uuidString)"
+    let suite2 = "com.livewallpaper.tests.upgradetest.\(UUID().uuidString)"
     let defaults2 = UserDefaults(suiteName: suite2)!
     defer { defaults2.removePersistentDomain(forName: suite2) }
     let s2 = SettingsStore(defaults: defaults2)
@@ -583,9 +682,9 @@ func testDesktopLevelAndGUIHelpers() throws {
 }
 
 // MARK: - 8. Frame Interpolation Phase Planning, End-to-End 60fps Upgrade & Revert Tests
-func testFrameInterpolation() throws {
+func testFrameInterpolation(fixtures: TestFixtures) throws {
     // 8a. SettingsStore interpolationTargetFPS default & persistence
-    let suite = "com.raphael.livewallpaper.interptest.\(UUID().uuidString)"
+    let suite = "com.livewallpaper.tests.interptest.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite) }
     let s = SettingsStore(defaults: defaults)
@@ -651,29 +750,14 @@ func testFrameInterpolation() throws {
         assertTrue(true, "Skipping VTFrameProcessor E2E on unsupported OS/hardware")
         return
     }
-    let liveLib = WallpaperLibrary()
-    guard let sample30 = liveLib.items.first(where: { $0.filename.hasPrefix("08_") }) else {
-        assertTrue(true, "Skipping E2E test without #08 sample")
-        return
-    }
 
     let fm = FileManager.default
     let tmpDir = fm.temporaryDirectory.appendingPathComponent("lw_interp_e2e_\(UUID().uuidString)", isDirectory: true)
     try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
     defer { try? fm.removeItem(at: tmpDir) }
 
-    let sampleSourceURL = fm.fileExists(atPath: liveLib.originalBackupURL(for: sample30).path)
-        ? liveLib.originalBackupURL(for: sample30)
-        : liveLib.url(for: sample30)
-    let clipURL = tmpDir.appendingPathComponent("clip_08.mp4")
-    let ffmpeg = Process()
-    ffmpeg.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
-    ffmpeg.arguments = ["-y", "-i", sampleSourceURL.path, "-t", "1.0", "-c", "copy", clipURL.path]
-    ffmpeg.standardOutput = Pipe()
-    ffmpeg.standardError = Pipe()
-    try ffmpeg.run()
-    ffmpeg.waitUntilExit()
-    assertEqual(ffmpeg.terminationStatus, Int32(0), "ffmpeg 1s clip extraction succeeded")
+    let clipURL = tmpDir.appendingPathComponent("clip_sample.mp4")
+    try fm.copyItem(at: fixtures.landscapeURL, to: clipURL)
 
     let tempLib = WallpaperLibrary(libraryDir: tmpDir)
     assertEqual(tempLib.items.count, 1, "Temp interpolation library loaded 1 clip")
@@ -713,8 +797,8 @@ func testFrameInterpolation() throws {
     assertTrue(tempLib.hasOriginalBackup(for: origItem), ".originals/ backup created")
     if let updated = finishedItem {
         assertTrue(updated.fps >= 58.0, "Output fps upgraded to ~60fps (got \(updated.fps))")
-        assertEqual(updated.width, 1920, "Output width preserved at 1920")
-        assertEqual(updated.height, 1080, "Output height preserved at 1080")
+        assertEqual(updated.width, 640, "Output width preserved at 640")
+        assertEqual(updated.height, 360, "Output height preserved at 360")
         assertTrue(updated.hasAudio, "Audio track preserved in interpolated clip")
         assertTrue(updated.originalFps != nil, "Manifest records originalFps")
 
@@ -841,20 +925,29 @@ func testGalleryCoverUniformSizing() {
 struct SwiftTestRunner {
     static func main() {
         _ = NSApplication.shared
+        let fixtures: TestFixtures
+        do {
+            fixtures = try TestFixtures()
+        } catch {
+            fputs("[FAIL] Unable to create synthetic test fixtures: \(error)\n", stderr)
+            exit(1)
+        }
+        defer { fixtures.cleanup() }
+
         testSettingsStore()
-        testWallpaperSlotView()
+        testWallpaperSlotView(fixtures: fixtures)
         testPowerMonitorObscuredScreens()
         testRotationLogicAndHistory()
         do {
-            try testWallpaperLibraryAndImport()
-            try testDesktopLevelAndGUIHelpers()
-            try testFrameInterpolation()
+            try testWallpaperLibraryAndImport(fixtures: fixtures)
+            try testDesktopLevelAndGUIHelpers(fixtures: fixtures)
+            try testFrameInterpolation(fixtures: fixtures)
         } catch {
             failures += 1
             fputs("[FAIL] Swift test threw: \(error)\n", stderr)
         }
         testGalleryCoverUniformSizing()
-        testLiveWallpapersDecode()
+        testLiveWallpapersDecode(fixtures: fixtures)
 
         print("Swift tests complete: \(passed) passed, \(failures) failed.")
         exit(failures == 0 ? 0 : 1)

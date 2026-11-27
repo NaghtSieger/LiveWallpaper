@@ -2,6 +2,10 @@
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
+if [[ "${1:-}" == "--ci" ]]; then
+  export LIVEWALLPAPER_CI=1
+fi
+export LIVEWALLPAPER_REPO_ROOT="$PROJECT_DIR"
 TMP_BIN="$(mktemp /tmp/livewallpaper_tests.XXXXXX)"
 trap 'rm -f "$TMP_BIN"' EXIT
 

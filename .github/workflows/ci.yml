@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          brew install ffmpeg swiftlint
+
+      - name: Run SwiftLint
+        run: make lint
+
+      - name: Run test suite (CI self-contained)
+        run: make test-ci
+
+      - name: Build and verify app bundle
+        run: |
+          make build
+          test -f dist/LiveWallpaper.app/Contents/MacOS/LiveWallpaper
+          test -f dist/LiveWallpaper.app/Contents/Resources/unpack_mpkg.py
+          test -f dist/LiveWallpaper.app/Contents/Resources/AppIcon.icns
+          codesign --verify --deep --strict dist/LiveWallpaper.app

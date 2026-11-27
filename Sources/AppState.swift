@@ -34,9 +34,9 @@ final class AppState: ObservableObject {
     @Published private(set) var currentSyncedItem: WallpaperItem?
     @Published private(set) var currentItemByScreen: [String: WallpaperItem] = [:]
 
-    @Published var selectedGalleryTargetScreenKey: String? = nil
+    @Published var selectedGalleryTargetScreenKey: String?
     @Published var isImporting: Bool = false
-    @Published var importStatusMessage: String? = nil
+    @Published var importStatusMessage: String?
     @Published var importIsError: Bool = false
     @Published private(set) var isInterpolating: Bool = false
     @Published private(set) var interpolationProgress: Double = 0

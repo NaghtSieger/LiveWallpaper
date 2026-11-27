@@ -92,10 +92,8 @@ final class PlaybackSource {
             itemObservation?.invalidate()
             itemObservation = nil
             if let out = videoOutput {
-                for playerItem in player.items() {
-                    if playerItem.outputs.contains(out) {
-                        playerItem.remove(out)
-                    }
+                for playerItem in player.items() where playerItem.outputs.contains(out) {
+                    playerItem.remove(out)
                 }
             }
             videoOutput = nil

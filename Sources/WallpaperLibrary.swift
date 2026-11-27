@@ -12,12 +12,21 @@ final class WallpaperLibrary {
     private static let supportedVideoExts: Set<String> = ["mp4", "mov", "m4v"]
 
     init(libraryDir: URL? = nil, unpackScriptURL: URL? = nil) {
-        let home = FileManager.default.homeDirectoryForCurrentUser
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
         self.libraryDir = libraryDir ?? home.appendingPathComponent("Movies/LiveWallpapers", isDirectory: true)
         self.manifestURL = self.libraryDir.appendingPathComponent("manifest.json")
+        let envScript = ProcessInfo.processInfo.environment["LIVEWALLPAPER_UNPACK_SCRIPT"]
+            .map { URL(fileURLWithPath: $0) }
+        let repoRootScript = ProcessInfo.processInfo.environment["LIVEWALLPAPER_REPO_ROOT"]
+            .map { URL(fileURLWithPath: $0, isDirectory: true).appendingPathComponent("scripts/unpack_mpkg.py") }
+        let cwdScript = URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true)
+            .appendingPathComponent("scripts/unpack_mpkg.py")
         self.unpackScriptURL = unpackScriptURL
             ?? Bundle.main.url(forResource: "unpack_mpkg", withExtension: "py")
-            ?? home.appendingPathComponent("Projects/personal/LiveWallpaper/scripts/unpack_mpkg.py")
+            ?? envScript
+            ?? repoRootScript
+            ?? cwdScript
         reload()
     }
 
@@ -126,9 +135,8 @@ final class WallpaperLibrary {
             completion(.success(0))
             return
         }
-        let pythonPath = FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/python3")
-            ? "/opt/homebrew/bin/python3"
-            : "/usr/bin/python3"
+        let pythonPath = ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"]
+            .first { FileManager.default.isExecutableFile(atPath: $0) } ?? "/usr/bin/python3"
         let scriptPath = unpackScriptURL.path
         let outPath = libraryDir.path
         let inputPaths = urls.map { $0.path }

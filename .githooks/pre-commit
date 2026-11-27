@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+staged_files="$(git diff --cached --name-only --diff-filter=ACMR)"
+if [[ -z "$staged_files" ]]; then
+  exit 0
+fi
+
+# 1. Guard against committing local filesystem home paths
+while IFS= read -r file; do
+  [[ "$file" == ".githooks/pre-commit" ]] && continue
+  if git show ":$file" 2>/dev/null | grep -qE '/Users/[A-Za-z0-9._-]+/'; then
+    echo "[pre-commit] ERROR: Found hardcoded local path (/Users/...) in staged file: $file" >&2
+    exit 1
+  fi
+done <<< "$staged_files"
+
+# 2. Check staged Python files
+py_files="$(echo "$staged_files" | grep -E '\.py$' || true)"
+if [[ -n "$py_files" ]]; then
+  while IFS= read -r pyf; do
+    python3 -m py_compile "$pyf"
+  done <<< "$py_files"
+fi
+
+# 3. Lint staged Swift files under Sources/ if swiftlint is available
+swift_sources="$(echo "$staged_files" | grep -E '^Sources/.*\.swift$' || true)"
+if [[ -n "$swift_sources" ]] && command -v swiftlint >/dev/null 2>&1; then
+  # shellcheck disable=SC2086
+  swiftlint lint --strict $swift_sources
+fi

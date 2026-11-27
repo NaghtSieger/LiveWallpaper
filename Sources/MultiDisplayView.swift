@@ -40,7 +40,7 @@ enum DisplayTopologyLayout {
 
 struct MultiDisplayView: View {
     @ObservedObject var appState: AppState
-    @State private var selectedScreenKey: String? = nil
+    @State private var selectedScreenKey: String?
 
     private var activeScreenInfo: ScreenInfo? {
         if let key = selectedScreenKey, let match = appState.screens.first(where: { $0.key == key }) {

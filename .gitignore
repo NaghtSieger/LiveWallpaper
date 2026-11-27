@@ -5,6 +5,11 @@ __pycache__/
 .build/
 .swiftpm/
 DerivedData/
+dist/
+build/
+.swiftlint.cache
 *.xcworkspace/
 *.xcuserstate
 *.tmp
+AGENTS.md
+CLAUDE.md

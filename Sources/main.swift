@@ -14,7 +14,7 @@ func runHeadlessInterpolationIfRequested() -> Int32? {
         return 1
     }
 
-    var libraryDir: URL? = nil
+    var libraryDir: URL?
     if let libIdx = args.firstIndex(of: "--library"), libIdx + 1 < args.count {
         libraryDir = URL(fileURLWithPath: args[libIdx + 1], isDirectory: true)
     }

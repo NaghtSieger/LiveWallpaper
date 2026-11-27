@@ -2,7 +2,8 @@
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
-APP_DIR="/Applications/LiveWallpaper.app"
+APP_DIR="${APP_DIR:-/Applications/LiveWallpaper.app}"
+SKIP_LSREGISTER="${SKIP_LSREGISTER:-0}"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
@@ -122,5 +123,7 @@ swiftc \
 
 codesign --force --deep --sign - "$APP_DIR"
 codesign --verify --deep --strict "$APP_DIR"
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DIR"
+if [[ "$SKIP_LSREGISTER" != "1" && "${CI:-false}" != "true" ]]; then
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DIR"
+fi
 echo "Built and signed: $APP_DIR"

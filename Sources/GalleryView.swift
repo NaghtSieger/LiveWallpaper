@@ -84,7 +84,7 @@ struct GalleryView: View {
 
     @State private var searchText: String = ""
     @State private var isDropTargeted: Bool = false
-    @State private var itemPendingTrash: WallpaperItem? = nil
+    @State private var itemPendingTrash: WallpaperItem?
 
     private var filteredWallpapers: [WallpaperItem] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
