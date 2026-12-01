@@ -70,15 +70,16 @@ final class TestFixtures {
         let ffmpeg = Process()
         ffmpeg.executableURL = URL(fileURLWithPath: resolveFFmpegPath())
         ffmpeg.arguments = [
-            "-y", "-v", "error",
+            "-nostdin", "-y", "-v", "error",
             "-f", "lavfi", "-i", "testsrc=size=\(size):rate=\(fps):duration=1.0",
             "-f", "lavfi", "-i", "sine=frequency=440:duration=1.0",
             "-c:v", "libx264", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-shortest",
             dest.path
         ]
-        ffmpeg.standardOutput = Pipe()
-        ffmpeg.standardError = Pipe()
+        ffmpeg.standardInput = FileHandle.nullDevice
+        ffmpeg.standardOutput = FileHandle.nullDevice
+        ffmpeg.standardError = FileHandle.nullDevice
         try ffmpeg.run()
         ffmpeg.waitUntilExit()
         guard ffmpeg.terminationStatus == 0 else {
@@ -679,6 +680,57 @@ func testDesktopLevelAndGUIHelpers(fixtures: TestFixtures) throws {
     LockScreenAerialSyncer.applyAerialXattrs(to: xattrFile, sourceURL: "https://example.com/std-remote.mov", etag: "\"abc-1\"")
     assertEqual(LockScreenAerialSyncer.readXattr(named: "SourceURL", at: xattrFile), "https://example.com/std-remote.mov", "SourceURL xattr round-trips cleanly")
     assertEqual(LockScreenAerialSyncer.readXattr(named: "LastETag", at: xattrFile), "\"abc-1\"", "LastETag xattr round-trips cleanly")
+
+    // 7h. HEVC temporal level info injection prevents VideoSampleReadingErrors Code=4 on unlock ramp-down
+    let rawHEVC = aerialTestDir.appendingPathComponent("raw_hevc.mov")
+    let taggedHEVC = aerialTestDir.appendingPathComponent("tagged_hevc.mov")
+    let hevcGen = Process()
+    hevcGen.executableURL = URL(fileURLWithPath: resolveFFmpegPath())
+    hevcGen.arguments = [
+        "-nostdin", "-y", "-v", "error",
+        "-f", "lavfi", "-i", "testsrc=size=320x180:rate=30:duration=0.5",
+        "-c:v", "libx265", "-tag:v", "hvc1", "-pix_fmt", "yuv420p",
+        "-x265-params", "log-level=error", "-an",
+        rawHEVC.path
+    ]
+    hevcGen.standardInput = FileHandle.nullDevice
+    hevcGen.standardOutput = FileHandle.nullDevice
+    hevcGen.standardError = FileHandle.nullDevice
+    try hevcGen.run()
+    hevcGen.waitUntilExit()
+    assertEqual(hevcGen.terminationStatus, 0, "Synthetic HEVC MOV generated via libx265")
+    assertTrue(!LockScreenAerialSyncer.hasHEVCTemporalLevelInfo(at: rawHEVC), "Raw ffmpeg HEVC MOV lacks HEVCTemporalLevelInfo before injection")
+    assertTrue(LockScreenAerialSyncer.injectHEVCTemporalLevelInfo(from: rawHEVC, to: taggedHEVC), "Injects HEVCTemporalLevelInfo via lossless AVAssetWriter passthrough")
+    assertTrue(LockScreenAerialSyncer.hasHEVCTemporalLevelInfo(at: taggedHEVC), "Injected MOV reports HEVCTemporalLevelInfo present")
+
+    let taggedAsset = AVURLAsset(url: taggedHEVC)
+    var verifiedLevel = -1
+    var verifiedProfile = -1
+    let semTrack = DispatchSemaphore(value: 0)
+    var loadedTrack: AVAssetTrack?
+    Task {
+        loadedTrack = try? await taggedAsset.loadTracks(withMediaType: .video).first
+        semTrack.signal()
+    }
+    semTrack.wait()
+    if let vTrack = loadedTrack, let reader = try? AVAssetReader(asset: taggedAsset) {
+        let out = AVAssetReaderTrackOutput(track: vTrack, outputSettings: nil)
+        reader.add(out)
+        reader.startReading()
+        for _ in 0..<4 {
+            guard let sb = out.copyNextSampleBuffer() else { break }
+            if CMSampleBufferGetNumSamples(sb) == 0 { continue }
+            if let atts = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[CFString: Any]],
+               let tl = atts.first?[kCMSampleAttachmentKey_HEVCTemporalLevelInfo] as? [CFString: Any] {
+                verifiedLevel = (tl[kCMHEVCTemporalLevelInfoKey_TemporalLevel] as? Int) ?? -1
+                verifiedProfile = (tl[kCMHEVCTemporalLevelInfoKey_ProfileIndex] as? Int) ?? -1
+                break
+            }
+        }
+        reader.cancelReading()
+    }
+    assertEqual(verifiedLevel, 0, "Injected HEVCTemporalLevelInfo sets base TemporalLevel 0")
+    assertTrue(verifiedProfile >= 1, "Injected HEVCTemporalLevelInfo preserves HEVC ProfileIndex")
 }
 
 // MARK: - 8. Frame Interpolation Phase Planning, End-to-End 60fps Upgrade & Revert Tests

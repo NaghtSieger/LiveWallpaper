@@ -1,4 +1,6 @@
+import AVFoundation
 import Cocoa
+import CoreMedia
 import Darwin
 import Foundation
 
@@ -100,7 +102,10 @@ final class LockScreenAerialSyncer {
             let plan = Self.assignSlots(for: assignments, availableSlotIDs: self.availableSlotIDs)
 
             if desiredMap == self.lastSyncedByDisplayUUID &&
-               plan.itemBySlotID.allSatisfy({ self.lastWrittenItemBySlot[$0.key] == $0.value.item.id }) {
+               plan.itemBySlotID.allSatisfy({
+                   self.lastWrittenItemBySlot[$0.key] == $0.value.item.id &&
+                   Self.hasHEVCTemporalLevelInfo(at: self.videosDir.appendingPathComponent("\($0.key).mov"))
+               }) {
                 self.ensureIndexPlistMatches(slotByDisplayUUID: plan.slotByDisplayUUID, defaultAssetID: plan.defaultSlotID)
                 return
             }
@@ -118,7 +123,10 @@ final class LockScreenAerialSyncer {
                 }
                 guard expectedGen == self.generation, self.settings.syncLockScreenAerial else { return }
 
-                if self.lastWrittenItemBySlot[slotID] != assignment.item.id || !fm.fileExists(atPath: slotURL.path) {
+                let slotNeedsUpgrade = self.lastWrittenItemBySlot[slotID] != assignment.item.id ||
+                    !fm.fileExists(atPath: slotURL.path) ||
+                    !Self.hasHEVCTemporalLevelInfo(at: slotURL)
+                if slotNeedsUpgrade {
                     do {
                         try Self.replaceFilePreserving0600(from: movURL, to: slotURL)
                         Self.ensureAerialXattrs(on: slotURL, sourceURL: self.slotSourceURLByID[slotID])
@@ -562,44 +570,245 @@ final class LockScreenAerialSyncer {
         }
     }
 
+    /// Checks whether the first decoded video sample carries HEVC temporal level metadata required by WallpaperAerialsExtension during unlock ramp-down.
+    static func hasHEVCTemporalLevelInfo(at url: URL) -> Bool {
+        guard FileManager.default.fileExists(atPath: url.path) else { return false }
+        let asset = AVURLAsset(url: url)
+        guard let trackInfo = loadVideoTrackInfo(from: asset),
+              let reader = try? AVAssetReader(asset: asset) else {
+            return false
+        }
+        let output = AVAssetReaderTrackOutput(track: trackInfo.track, outputSettings: nil)
+        output.alwaysCopiesSampleData = false
+        guard reader.canAdd(output) else { return false }
+        reader.add(output)
+        guard reader.startReading() else { return false }
+        defer { reader.cancelReading() }
+
+        for _ in 0..<8 {
+            guard let sb = output.copyNextSampleBuffer() else { break }
+            if CMSampleBufferGetNumSamples(sb) == 0 {
+                continue
+            }
+            guard let arr = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[CFString: Any]],
+                  let first = arr.first else {
+                return false
+            }
+            return first[kCMSampleAttachmentKey_HEVCTemporalLevelInfo] != nil
+        }
+        return false
+    }
+
+    /// Parses profile, tier, level, and compatibility/constraint flags from the track's hvcC atom for HEVC temporal level metadata.
+    static func extractHEVCTemporalLevelInfo(from formatDescription: CMFormatDescription) -> [CFString: Any] {
+        var profileSpace = 0
+        var tierFlag = 0
+        var profileIndex = 1
+        var compat = Data([0x60, 0x00, 0x00, 0x00])
+        var constraint = Data([0xb0, 0x00, 0x00, 0x00, 0x00, 0x00])
+        var levelIndex = 150
+
+        if let ext = CMFormatDescriptionGetExtensions(formatDescription) as? [String: Any],
+           let atoms = ext["SampleDescriptionExtensionAtoms"] as? [String: Any],
+           let hvcc = atoms["hvcC"] as? Data,
+           hvcc.count >= 13 {
+            let b1 = hvcc[1]
+            profileSpace = Int((b1 >> 6) & 0x03)
+            tierFlag = Int((b1 >> 5) & 0x01)
+            profileIndex = Int(b1 & 0x1F)
+            compat = hvcc.subdata(in: 2..<6)
+            constraint = hvcc.subdata(in: 6..<12)
+            levelIndex = Int(hvcc[12])
+        }
+
+        return [
+            kCMHEVCTemporalLevelInfoKey_TemporalLevel: 0,
+            kCMHEVCTemporalLevelInfoKey_ProfileSpace: profileSpace,
+            kCMHEVCTemporalLevelInfoKey_TierFlag: tierFlag,
+            kCMHEVCTemporalLevelInfoKey_ProfileIndex: profileIndex,
+            kCMHEVCTemporalLevelInfoKey_ProfileCompatibilityFlags: compat,
+            kCMHEVCTemporalLevelInfoKey_ConstraintIndicatorFlags: constraint,
+            kCMHEVCTemporalLevelInfoKey_LevelIndex: levelIndex
+        ]
+    }
+
+    /// Losslessly remuxes an HEVC QuickTime movie while attaching HEVCTemporalLevelInfo so macOS Aerial unlock ramp-down never hits VideoSampleReadingErrors Code=4.
+    static func injectHEVCTemporalLevelInfo(from sourceURL: URL, to destinationURL: URL) -> Bool {
+        let asset = AVURLAsset(url: sourceURL)
+        guard let trackInfo = loadVideoTrackInfo(from: asset),
+              let formatDescription = trackInfo.formatDescription,
+              let reader = try? AVAssetReader(asset: asset) else {
+            return false
+        }
+
+        let readerOutput = AVAssetReaderTrackOutput(track: trackInfo.track, outputSettings: nil)
+        readerOutput.alwaysCopiesSampleData = false
+        guard reader.canAdd(readerOutput) else { return false }
+        reader.add(readerOutput)
+
+        try? FileManager.default.removeItem(at: destinationURL)
+        guard let writer = try? AVAssetWriter(outputURL: destinationURL, fileType: .mov) else {
+            return false
+        }
+        writer.shouldOptimizeForNetworkUse = true
+
+        let videoInput = AVAssetWriterInput(
+            mediaType: .video,
+            outputSettings: nil,
+            sourceFormatHint: formatDescription
+        )
+        videoInput.expectsMediaDataInRealTime = false
+        videoInput.transform = trackInfo.preferredTransform
+        guard writer.canAdd(videoInput) else { return false }
+        writer.add(videoInput)
+
+        guard reader.startReading(), writer.startWriting() else {
+            reader.cancelReading()
+            return false
+        }
+
+        let tlInfo = extractHEVCTemporalLevelInfo(from: formatDescription) as NSDictionary
+        let tlCF: CFDictionary = tlInfo
+        let tlKeyRaw = Unmanaged.passUnretained(kCMSampleAttachmentKey_HEVCTemporalLevelInfo).toOpaque()
+        let tlValRaw = Unmanaged.passUnretained(tlCF).toOpaque()
+
+        var sessionStarted = false
+        var appendedCount = 0
+
+        while let sb = readerOutput.copyNextSampleBuffer() {
+            if CMSampleBufferGetNumSamples(sb) == 0 {
+                continue
+            }
+            if !sessionStarted {
+                let pts = CMSampleBufferGetPresentationTimeStamp(sb)
+                writer.startSession(atSourceTime: pts.isValid ? pts : .zero)
+                sessionStarted = true
+            }
+            if let arr = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: true),
+               CFArrayGetCount(arr) > 0,
+               let rawDict = CFArrayGetValueAtIndex(arr, 0) {
+                let dict = unsafeBitCast(rawDict, to: CFMutableDictionary.self)
+                if !CFDictionaryContainsKey(dict, tlKeyRaw) {
+                    CFDictionarySetValue(dict, tlKeyRaw, tlValRaw)
+                }
+            }
+            while !videoInput.isReadyForMoreMediaData && writer.status == .writing {
+                Thread.sleep(forTimeInterval: 0.002)
+            }
+            guard writer.status == .writing, videoInput.append(sb) else {
+                reader.cancelReading()
+                writer.cancelWriting()
+                try? FileManager.default.removeItem(at: destinationURL)
+                return false
+            }
+            appendedCount += 1
+        }
+
+        if reader.status == .failed || !sessionStarted {
+            reader.cancelReading()
+            writer.cancelWriting()
+            try? FileManager.default.removeItem(at: destinationURL)
+            return false
+        }
+
+        videoInput.markAsFinished()
+        let sem = DispatchSemaphore(value: 0)
+        writer.finishWriting {
+            sem.signal()
+        }
+        sem.wait()
+
+        guard writer.status == .completed && appendedCount > 0 else {
+            try? FileManager.default.removeItem(at: destinationURL)
+            return false
+        }
+        return true
+    }
+
+    private struct LoadedVideoTrackInfo {
+        let track: AVAssetTrack
+        let formatDescription: CMFormatDescription?
+        let preferredTransform: CGAffineTransform
+    }
+
+    private static func loadVideoTrackInfo(from asset: AVURLAsset) -> LoadedVideoTrackInfo? {
+        let sem = DispatchSemaphore(value: 0)
+        var result: LoadedVideoTrackInfo?
+
+        Task {
+            do {
+                let tracks = try await asset.loadTracks(withMediaType: .video)
+                if let track = tracks.first {
+                    let descs = try await track.load(.formatDescriptions)
+                    let transform = try await track.load(.preferredTransform)
+                    result = LoadedVideoTrackInfo(
+                        track: track,
+                        formatDescription: descs.first,
+                        preferredTransform: transform
+                    )
+                }
+            } catch {
+                result = nil
+            }
+            sem.signal()
+        }
+        sem.wait()
+        return result
+    }
+
+    private static func isCachedMovFresh(sourceURL: URL, cachedURL: URL) -> Bool {
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey]
+        guard let srcDate = (try? sourceURL.resourceValues(forKeys: keys))?.contentModificationDate,
+              let cacheDate = (try? cachedURL.resourceValues(forKeys: keys))?.contentModificationDate else {
+            return true
+        }
+        return cacheDate >= srcDate
+    }
+
     private func prepareAerialMovSync(for item: WallpaperItem, videoURL: URL) -> URL? {
         let fm = FileManager.default
         try? fm.createDirectory(at: aerialCacheDir, withIntermediateDirectories: true)
         let dest = cachedMovURL(for: item)
-        if fm.fileExists(atPath: dest.path) {
+        if fm.fileExists(atPath: dest.path),
+           Self.isCachedMovFresh(sourceURL: videoURL, cachedURL: dest),
+           Self.hasHEVCTemporalLevelInfo(at: dest) {
             return dest
         }
 
+        let rawTmp = aerialCacheDir.appendingPathComponent(".\(item.id)_raw_tmp.mov")
         let tmp = aerialCacheDir.appendingPathComponent(".\(item.id)_tmp.mov")
+        try? fm.removeItem(at: rawTmp)
         try? fm.removeItem(at: tmp)
 
         let ffmpegPath = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"]
             .first { fm.isExecutableFile(atPath: $0) } ?? "/usr/bin/ffmpeg"
 
-        var args: [String] = ["-y", "-v", "error", "-i", videoURL.path]
+        var args: [String] = ["-nostdin", "-y", "-v", "error", "-i", videoURL.path]
         if item.isPortrait {
             let filter = "split[bg][fg];[bg]scale=2560:1440:force_original_aspect_ratio=increase,crop=2560:1440,gblur=sigma=32,eq=brightness=-0.12[b];[fg]scale=-2:1440[f];[b][f]overlay=(W-w)/2:(H-h)/2"
             args += [
                 "-filter_complex", filter,
                 "-c:v", "hevc_videotoolbox", "-q:v", "78", "-tag:v", "hvc1",
                 "-an", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
-                "-movflags", "+faststart", tmp.path
+                "-movflags", "+faststart", rawTmp.path
             ]
         } else if item.codec == "hevc" {
             args += [
-                "-c:v", "copy", "-an", "-tag:v", "hvc1", "-movflags", "+faststart", tmp.path
+                "-c:v", "copy", "-an", "-tag:v", "hvc1", "-movflags", "+faststart", rawTmp.path
             ]
         } else {
             args += [
                 "-c:v", "hevc_videotoolbox", "-q:v", "78", "-tag:v", "hvc1",
                 "-an", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
-                "-movflags", "+faststart", tmp.path
+                "-movflags", "+faststart", rawTmp.path
             ]
         }
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: ffmpegPath)
         proc.arguments = args
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
         let errPipe = Pipe()
         proc.standardError = errPipe
 
@@ -607,19 +816,28 @@ final class LockScreenAerialSyncer {
             try proc.run()
             let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
             proc.waitUntilExit()
-            if proc.terminationStatus == 0, fm.fileExists(atPath: tmp.path) {
-                try? fm.removeItem(at: dest)
-                try fm.moveItem(at: tmp, to: dest)
-                AppLog.info("Prepared Lock Screen Aerial mov for \(item.title)")
-                return dest
-            } else {
+            guard proc.terminationStatus == 0, fm.fileExists(atPath: rawTmp.path) else {
                 let errMsg = String(data: errData, encoding: .utf8) ?? ""
                 AppLog.error("ffmpeg failed preparing Aerial mov for \(item.filename): \(errMsg)")
+                try? fm.removeItem(at: rawTmp)
+                return nil
+            }
+
+            let injected = Self.injectHEVCTemporalLevelInfo(from: rawTmp, to: tmp)
+            try? fm.removeItem(at: rawTmp)
+            guard injected, fm.fileExists(atPath: tmp.path) else {
+                AppLog.error("Failed injecting HEVC temporal level info for \(item.filename)")
                 try? fm.removeItem(at: tmp)
                 return nil
             }
+
+            try? fm.removeItem(at: dest)
+            try fm.moveItem(at: tmp, to: dest)
+            AppLog.info("Prepared Lock Screen Aerial mov for \(item.title)")
+            return dest
         } catch {
             AppLog.error("Failed launching ffmpeg for Aerial mov: \(error.localizedDescription)")
+            try? fm.removeItem(at: rawTmp)
             try? fm.removeItem(at: tmp)
             return nil
         }
